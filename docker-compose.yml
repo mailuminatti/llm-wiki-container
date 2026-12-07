@@ -1,0 +1,22 @@
+# Example stack for the prebuilt image.
+#
+#   export LLM_WIKI_API_TOKEN="$(openssl rand -hex 32)"
+#   docker compose up -d
+#
+# The token is interpolated from your environment (or a local .env file); it is
+# never stored in this file.
+services:
+  llm-wiki:
+    image: ghcr.io/mailuminatti/llm-wiki-container:latest
+    container_name: llm-wiki
+    restart: unless-stopped
+    ports:
+      - "19828:19828"
+    environment:
+      LLM_WIKI_BIND_HOST: 0.0.0.0
+      LLM_WIKI_API_TOKEN: ${LLM_WIKI_API_TOKEN:?set me}
+    volumes:
+      - llm-wiki-data:/data
+
+volumes:
+  llm-wiki-data:

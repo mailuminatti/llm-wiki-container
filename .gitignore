@@ -1,0 +1,14 @@
+# local secrets
+.env
+.env.*
+!.env.example
+
+# build + runtime artifacts
+*.log
+*.deb
+
+# editors / OS
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
