@@ -1,0 +1,3 @@
+FROM ghcr.io/mailuminatti/llm-wiki-container:0.6.13@sha256:4990ff17f2f59f44087ca2cd1899954e5a1c38235f92c4cd62b53095ff6450f8
+COPY --chmod=0755 llm-wiki /usr/bin/llm-wiki
+ENV LLM_WIKI_PROJECT_ROOT=/data/projects

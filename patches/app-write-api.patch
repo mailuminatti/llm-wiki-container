@@ -1,0 +1,319 @@
+diff --git a/src-tauri/src/api_server.rs b/src-tauri/src/api_server.rs
+index ff58125..b2ae0f9 100644
+--- a/src-tauri/src/api_server.rs
++++ b/src-tauri/src/api_server.rs
+@@ -359,6 +359,10 @@ fn handle_request(
+ 
+     match (method, parts.as_slice()) {
+         (&Method::Get, ["projects"]) => handle_projects(app),
++        (&Method::Post, ["projects"]) => handle_provision_project(app, body),
++        (&Method::Post, ["projects", project_id, "files", "write"]) => {
++            handle_write_text(app, project_id, body)
++        }
+         (&Method::Get, ["projects", project_id, "files"]) => handle_files(app, project_id, query),
+         (&Method::Get, ["projects", project_id, "files", "content"]) => {
+             handle_file_content(app, project_id, query)
+@@ -440,7 +444,10 @@ fn is_token_required_request(method: &Method, path: &str) -> bool {
+     method == &Method::Post
+         && matches!(
+             parts.as_slice(),
+-            ["projects", _, "pages", "embed"] | ["projects", _, "pages", "write"]
++            ["projects"]
++                | ["projects", _, "files", "write"]
++                | ["projects", _, "pages", "embed"]
++                | ["projects", _, "pages", "write"]
+         )
+ }
+ 
+@@ -502,7 +509,9 @@ fn body_limit_for_request(method: &Method, url: &str) -> usize {
+     }
+     match parts.as_deref() {
+         Some(["projects", _, "chat"]) => MAX_CHAT_BODY_BYTES,
+-        Some(["projects", _, "pages", "write"]) => MAX_PAGE_WRITE_BODY_BYTES,
++        Some(["projects", _, "pages", "write"] | ["projects", _, "files", "write"]) => {
++            MAX_PAGE_WRITE_BODY_BYTES
++        }
+         _ => MAX_BODY_BYTES,
+     }
+ }
+@@ -760,6 +769,46 @@ struct ProjectEntry {
+     current: bool,
+ }
+ 
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct ProvisionProjectRequest {
++    name: String,
++    path: Option<String>,
++}
++
++fn handle_provision_project(app: &AppHandle, body: &str) -> ApiResponse {
++    let request: ProvisionProjectRequest = match serde_json::from_str(body) {
++        Ok(request) => request,
++        Err(error) => return err(400, format!("Invalid JSON: {error}")),
++    };
++    match crate::project_mutations::provision(app, &request.name, request.path.as_deref()) {
++        Ok(project) => {
++            if let Ok(mut cache) = APP_STATE_CACHE.get_or_init(|| Mutex::new(None)).lock() {
++                *cache = None;
++            }
++            ok(json!({ "ok": true, "project": project }))
++        }
++        Err((status, error)) => err(status, error),
++    }
++}
++
++fn handle_write_text(app: &AppHandle, project_id: &str, body: &str) -> ApiResponse {
++    let project = match resolve_project(app, project_id) {
++        Ok(project) => project,
++        Err(error) => return err(404, error),
++    };
++    let request: WritePageRequest = match serde_json::from_str(body) {
++        Ok(request) => request,
++        Err(error) => return err(400, format!("Invalid JSON: {error}")),
++    };
++    match crate::project_mutations::write_text(
++        Path::new(&project.path), &request.path, &request.content, request.allow_overwrite,
++    ) {
++        Ok(result) => ok(json!({ "ok": true, "projectId": project.id, "result": result })),
++        Err((status, error)) => err(status, error),
++    }
++}
++
+ fn handle_projects(app: &AppHandle) -> ApiResponse {
+     let projects = load_projects(app);
+     let current_project = projects.iter().find(|project| project.current).cloned();
+diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
+index e66522b..91ff688 100644
+--- a/src-tauri/src/lib.rs
++++ b/src-tauri/src/lib.rs
+@@ -5,6 +5,7 @@ mod commands;
+ mod cors;
+ mod panic_guard;
+ mod proxy;
++mod project_mutations;
+ mod server_bind;
+ mod tray;
+ mod types;
+@@ -647,6 +648,7 @@ pub fn run() {
+             commands::fs::get_file_md5,
+             commands::fs::read_file_as_base64,
+             commands::project::create_project,
++            project_mutations::upsert_project_registry,
+             commands::project::open_project,
+             commands::project::open_project_folder,
+             commands::project::open_path_in_project,
+diff --git a/src-tauri/src/project_mutations.rs b/src-tauri/src/project_mutations.rs
+new file mode 100644
+index 0000000..7381f6c
+--- /dev/null
++++ b/src-tauri/src/project_mutations.rs
+@@ -0,0 +1,168 @@
++use std::fs::{self, OpenOptions};
++use std::io::{self, Write};
++use std::path::{Path, PathBuf};
++use std::sync::Mutex;
++
++use serde_json::{json, Map, Value};
++use tauri::AppHandle;
++use tauri_plugin_store::StoreExt;
++use uuid::Uuid;
++
++use crate::commands::project::create_project;
++
++type MutationError = (u16, String);
++static REGISTRY_LOCK: Mutex<()> = Mutex::new(());
++const STORE_NAME: &str = "app-state.json";
++const REGISTRY_KEY: &str = "projectRegistry";
++
++fn storage_error(error: impl std::fmt::Display) -> MutationError {
++    (500, error.to_string())
++}
++
++fn valid_segment(segment: &str) -> bool {
++    !segment.is_empty()
++        && !segment.starts_with('.')
++        && !segment.ends_with(['.', ' '])
++        && !segment.chars().any(|c| c.is_control() || "<>:\"/\\|?*".contains(c))
++}
++
++// Walk one segment at a time. Reject symlinks even when their current targets
++// are inside the project so neither allowed root can alias another subtree.
++fn directories(root: &Path, segments: &[&str]) -> Result<PathBuf, MutationError> {
++    let mut dir = root.to_owned();
++    for segment in segments {
++        dir.push(segment);
++        match fs::create_dir(&dir) {
++            Ok(()) => {}
++            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
++            Err(e) => return Err(storage_error(e)),
++        }
++        if !fs::symlink_metadata(&dir).map_err(storage_error)?.is_dir() {
++            return Err((400, "Path crosses a symlink or a non-directory".into()));
++        }
++    }
++    Ok(dir)
++}
++
++#[tauri::command]
++pub fn upsert_project_registry(
++    app: AppHandle,
++    id: String,
++    path: String,
++    name: String,
++) -> Result<(), String> {
++    let _guard = REGISTRY_LOCK.lock().map_err(|e| e.to_string())?;
++    save_registry_entry(&app, &id, &path, &name)
++}
++
++fn save_registry_entry(app: &AppHandle, id: &str, path: &str, name: &str) -> Result<(), String> {
++    let store = app.store(STORE_NAME).map_err(|e| e.to_string())?;
++    let previous = store.get(REGISTRY_KEY);
++    let mut registry = match previous.as_ref() {
++        None => Map::new(),
++        Some(Value::Object(entries)) => entries.clone(),
++        Some(_) => return Err("Project registry is not a JSON object".into()),
++    };
++    registry.insert(id.into(), json!({
++        "id": id, "path": path, "name": name, "lastOpened": chrono::Utc::now().timestamp_millis()
++    }));
++    store.set(REGISTRY_KEY, Value::Object(registry));
++    if let Err(error) = store.save() {
++        if let Some(previous) = previous {
++            store.set(REGISTRY_KEY, previous);
++        } else {
++            store.delete(REGISTRY_KEY);
++        }
++        return Err(error.to_string());
++    }
++    Ok(())
++}
++
++pub fn provision(app: &AppHandle, name: &str, parent: Option<&str>) -> Result<Value, MutationError> {
++    let root = std::env::var_os("LLM_WIKI_PROJECT_ROOT")
++        .filter(|path| Path::new(path).is_absolute())
++        .ok_or_else(|| (503, "Managed project root is not configured".into()))?;
++    let name = name.trim();
++    let segments: Vec<_> = parent.map(|p| p.split('/').collect()).unwrap_or_default();
++    if !valid_segment(name) || segments.iter().any(|part| !valid_segment(part)) {
++        return Err((400, "Use a project name and a relative parent path under the managed root".into()));
++    }
++    let _guard = REGISTRY_LOCK.lock().map_err(storage_error)?;
++    fs::create_dir_all(&root).map_err(storage_error)?;
++    let root = fs::canonicalize(root).map_err(storage_error)?;
++    let parent = directories(&root, &segments)?;
++    let target = parent.join(name);
++    match fs::symlink_metadata(&target) {
++        Ok(_) => return Err((409, "Project directory already exists".into())),
++        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
++        Err(e) => return Err(storage_error(e)),
++    }
++
++    let id = Uuid::new_v4().to_string();
++    let stage = parent.join(format!(".provision-{id}"));
++    fs::create_dir(&stage).map_err(storage_error)?;
++    let result = (|| {
++        let scaffold = create_project(name.into(), stage.to_string_lossy().into_owned())
++            .map_err(storage_error)?;
++        let scaffold = Path::new(&scaffold.path);
++        let identity = scaffold.join(".llm-wiki");
++        fs::create_dir(&identity).map_err(storage_error)?;
++        let identity_json = json!({ "id": id, "createdAt": chrono::Utc::now().timestamp_millis() });
++        fs::write(identity.join("project.json"), identity_json.to_string()).map_err(storage_error)?;
++        fs::rename(scaffold, &target).map_err(storage_error)?;
++        let path = target.to_string_lossy().replace('\\', "/");
++        if let Err(error) = save_registry_entry(app, &id, &path, name) {
++            // Revert only the directory this request created.
++            let _ = fs::rename(&target, scaffold);
++            return Err(storage_error(error));
++        }
++        Ok(json!({ "id": id, "name": name, "path": path, "current": false }))
++    })();
++    let _ = fs::remove_dir_all(&stage);
++    result
++}
++
++pub fn write_text(root: &Path, relative: &str, content: &str, overwrite: bool) -> Result<Value, MutationError> {
++    let segments: Vec<_> = relative.split('/').collect();
++    let allowed_root = matches!(segments.as_slice(), ["wiki", _, ..] | ["raw", "sources", _, ..]);
++    if !allowed_root || segments.iter().any(|segment| !valid_segment(segment)) {
++        return Err((400, "Use a project-relative path under wiki/ or raw/sources/".into()));
++    }
++    if content.len() > 2 * 1024 * 1024 {
++        return Err((413, "Text exceeds the 2 MiB limit".into()));
++    }
++    let (name, parents) = segments.split_last().expect("validated nonempty path");
++    let root = fs::canonicalize(root).map_err(storage_error)?;
++    let parent = directories(&root, parents)?;
++    let target = parent.join(name);
++    match fs::symlink_metadata(&target) {
++        Ok(meta) if !meta.is_file() => return Err((400, "Destination is not a regular file".into())),
++        Ok(_) if !overwrite => return Err((409, "File already exists; allow_overwrite is false".into())),
++        Ok(_) => {}
++        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
++        Err(e) => return Err(storage_error(e)),
++    }
++
++    let temporary = parent.join(format!(".write-{}", Uuid::new_v4()));
++    let mut file = OpenOptions::new().create_new(true).write(true).open(&temporary).map_err(storage_error)?;
++    let result = (|| {
++        file.write_all(content.as_bytes()).map_err(storage_error)?;
++        file.sync_all().map_err(storage_error)?;
++        drop(file);
++        if overwrite {
++            fs::rename(&temporary, &target).map_err(storage_error)?;
++        } else {
++            // Link atomically so simultaneous first writes cannot overwrite each other.
++            fs::hard_link(&temporary, &target).map_err(|error| {
++                if error.kind() == io::ErrorKind::AlreadyExists {
++                    (409, "File already exists; allow_overwrite is false".into())
++                } else {
++                    storage_error(error)
++                }
++            })?;
++        }
++        Ok(json!({ "path": relative, "resolvedPath": target, "bytesWritten": content.len() }))
++    })();
++    let _ = fs::remove_file(&temporary);
++    result
++}
+diff --git a/src/lib/project-identity.ts b/src/lib/project-identity.ts
+index 12352b4..64f5025 100644
+--- a/src/lib/project-identity.ts
++++ b/src/lib/project-identity.ts
+@@ -13,6 +13,7 @@
+  *     `{ [id]: { id, path, name, lastOpened } }`
+  */
+ 
++import { invoke } from "@tauri-apps/api/core"
+ import { load } from "@tauri-apps/plugin-store"
+ import { readFile, writeFile } from "@/commands/fs"
+ import { normalizePath } from "@/lib/path-utils"
+@@ -83,11 +84,6 @@ export async function loadRegistry(): Promise<ProjectRegistry> {
+   }
+ }
+ 
+-async function saveRegistry(registry: ProjectRegistry): Promise<void> {
+-  const store = await getStore()
+-  await store.set(REGISTRY_KEY, registry)
+-}
+-
+ /**
+  * Create or update the registry entry for this project. Call on open /
+  * create / switch so the path always reflects the latest known location.
+@@ -97,14 +93,7 @@ export async function upsertProjectInfo(
+   path: string,
+   name: string,
+ ): Promise<void> {
+-  const registry = await loadRegistry()
+-  registry[id] = {
+-    id,
+-    path: normalizePath(path),
+-    name,
+-    lastOpened: Date.now(),
+-  }
+-  await saveRegistry(registry)
++  await invoke("upsert_project_registry", { id, path: normalizePath(path), name })
+ }
+ 
+ /**
